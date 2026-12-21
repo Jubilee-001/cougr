@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# scripts/thruput-smoke.sh
+#
+# FutureNet smoke test for Cougr Thruput projects.
+#
+# Runs identically in CI (workflow_dispatch / schedule) and locally. Every
+# step executes inside a temporary HOME directory so no keys, seeds, or CLI
+# configs are ever written to the user's real home; only temporary
+# directories are used.
+#
+# It writes a sanitized JSON summary to the repository root
+# (thruput-smoke-summary.json). The summary never contains keys, seeds,
+# configs, or ELF artifacts.
+#
+# Exit codes:
+#   0  success
+#   1  script or usage error
+#   2  network / faucet / RPC unavailable
+#   3  contract check failure
+#
+# Run from the repository root:
+#   bash scripts/thruput-smoke.sh
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT" || exit 1
+
+SUMMARY_FILE="$REPO_ROOT/thruput-smoke-summary.json"
+
+WORK_ROOT="$(mktemp -d)"
+HOME_DIR="$(mktemp -d)"
+export HOME="$HOME_DIR"
+
+EXIT_OK=0
+EXIT_SCRIPT=1
+EXIT_NETWORK=2
+EXIT_CONTRACT=3
+
+overall_exit=$EXIT_OK
+RESULTS_JSON=""
+
+# Invoked via trap on EXIT below.
+# shellcheck disable=SC2329
+cleanup() {
+  rm -rf "$WORK_ROOT" "$HOME_DIR"
+}
+trap cleanup EXIT
+
+# --- helpers ----------------------------------------------------------------
+
+iso_now() {
+  date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'unknown'
+}
+
+json_escape() {
+  local s
+  s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  printf '%s' "$s"
+}
+
+json_str() {
+  printf '"%s"' "$(json_escape "$1")"
+}
+
+# Extract a value from a JSON file by dot path. Prints nothing (and exits 0)
+# when the path is absent. For arrays, prints each element on its own line.
+json_get() {
+  local file="$1"
+  local path="$2"
+  [ -f "$file" ] || return 0
+  python3 - "$file" "$path" <<'PY'
+import json
+import sys
+
+file, path = sys.argv[1], sys.argv[2]
+try:
+    with open(file, encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    sys.exit(0)
+
+current = data
+for part in path.split("."):
+    if isinstance(current, dict) and part in current:
+        current = current[part]
+    else:
+        sys.exit(0)
+
+if isinstance(current, list):
+    for item in current:
+        print(item)
+elif current is not None:
+    print(current)
+PY
+}
+
+# Record one project result in the JSON results array.
+# add_result <project> <status> <exit_code> <stage> <message>
+add_result() {
+  local project="$1"
+  local status="$2"
+  local code="$3"
+  local stage="$4"
+  local message="$5"
+  local entry
+  entry="$(printf '{"project":%s,"status":%s,"exit_code":%s,"stage":%s,"message":%s,"timestamp":%s}' \
+    "$(json_str "$project")" \
+    "$(json_str "$status")" \
+    "$(json_str "$code")" \
+    "$(json_str "$stage")" \
+    "$(json_str "$message")" \
+    "$(json_str "$(iso_now)")")"
+  if [ -z "$RESULTS_JSON" ]; then
+    RESULTS_JSON="[$entry]"
+  else
+    RESULTS_JSON="${RESULTS_JSON%]},$entry]"
+  fi
+}
+
+write_summary() {
+  local overall_status="$1"
+  cat >"$SUMMARY_FILE" <<EOF
+{
+  "generated_at": $(json_str "$(iso_now)"),
+  "network": "futurenet",
+  "home_is_temporary": true,
+  "overall_status": $(json_str "$overall_status"),
+  "overall_exit_code": $overall_exit,
+  "projects": ${RESULTS_JSON:-[]}
+}
+EOF
+}
+
+# Run a thruput subcommand exactly as typed; thruput must be on PATH.
+thruput_run() {
+  command thruput "$@"
+}
+
+# --- discovery --------------------------------------------------------------
+
+# Print one project directory per line: every Cargo.toml-bearing directory
+# under examples/thruput/*/, plus crates/cougr-thruput/ when present.
+discover_projects() {
+  local found=()
+  local dir
+  for dir in "$REPO_ROOT"/examples/thruput/*/; do
+    [ -d "$dir" ] || continue
+    [ -f "$dir/Cargo.toml" ] || continue
+    found+=("$dir")
+  done
+  if [ -f "$REPO_ROOT/crates/cougr-thruput/Cargo.toml" ]; then
+    found+=("$REPO_ROOT/crates/cougr-thruput/")
+  fi
+  printf '%s\n' "${found[@]}"
+}
+
+# --- smoke one project ------------------------------------------------------
+
+smoke_project() {
+  local project_dir="$1"
+  local project_name
+  project_name="$(basename "$project_dir")"
+  local smoke_json="$project_dir/smoke.json"
+
+  # Isolated work directory so target/ and any artifacts stay out of git.
+  local project_work="$WORK_ROOT/$project_name"
+  mkdir -p "$project_work"
+
+  local stage="init"
+  local code
+
+  # 1. Create a temporary profile and signing key.
+  if ! (cd "$project_work" && thruput_run init --non-interactive --generate-key >/dev/null 2>&1); then
+    add_result "$project_name" "error" "$EXIT_SCRIPT" "$stage" "thruput init failed"
+    overall_exit=$(( overall_exit > EXIT_SCRIPT ? overall_exit : EXIT_SCRIPT ))
+    return
+  fi
+
+  # 2. Faucet: airdrop on FutureNet (network / faucet).
+  stage="airdrop"
+  if ! (cd "$project_work" && thruput_run airdrop --profile futurenet >/dev/null 2>&1); then
+    add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet airdrop unavailable"
+    overall_exit=$(( overall_exit > EXIT_NETWORK ? overall_exit : EXIT_NETWORK ))
+    return
+  fi
+
+  # 3. Estimate deployment cost (RPC).
+  stage="estimate"
+  if ! (cd "$project_work" && thruput_run deploy --profile futurenet --estimate >/dev/null 2>&1); then
+    add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet deploy estimate unavailable"
+    overall_exit=$(( overall_exit > EXIT_NETWORK ? overall_exit : EXIT_NETWORK ))
+    return
+  fi
+
+  # Deploy configuration from the optional per-project smoke.json.
+  local fund=""
+  local init_method=""
+  local init_args=()
+  if [ -f "$smoke_json" ]; then
+    fund="$(json_get "$smoke_json" deploy.fund)"
+    init_method="$(json_get "$smoke_json" deploy.init.method)"
+    if [ -n "$init_method" ]; then
+      while IFS= read -r arg; do
+        [ -n "$arg" ] && init_args+=("$arg")
+      done < <(json_get "$smoke_json" deploy.init.args)
+    fi
+  fi
+
+  # 4. Deploy with explicit --fund and --init plus --non-interactive --yes.
+  #    Only attempted when smoke.json configures both --fund and --init, since
+  #    those values are project-specific (see the per-project README for the
+  #    funding estimate and init call). When not configured, the network
+  #    steps above (init, airdrop, estimate) still validate Futurenet access.
+  stage="deploy"
+  if [ -n "$fund" ] && [ -n "$init_method" ]; then
+    local deploy_args=(--profile futurenet --fund "$fund" --init "$init_method" --non-interactive --yes)
+    local arg
+    for arg in "${init_args[@]+"${init_args[@]}"}"; do
+      deploy_args+=(--init-arg "$arg")
+    done
+    if ! (cd "$project_work" && thruput_run deploy "${deploy_args[@]}" >/dev/null 2>&1); then
+      add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet deploy failed"
+      overall_exit=$(( overall_exit > EXIT_NETWORK ? overall_exit : EXIT_NETWORK ))
+      return
+    fi
+  fi
+
+  # 5. Call / view checks from smoke.json (contract checks).
+  stage="checks"
+  if [ -f "$smoke_json" ]; then
+    local check_failed=0
+    while IFS=$'\t' read -r -a fields; do
+      [ "${#fields[@]}" -gt 0 ] || continue
+      local kind="${fields[0]}"
+      [ -n "$kind" ] || continue
+      local method="${fields[1]:-}"
+      local check_args=("${fields[@]:2}")
+      local check_cmd=()
+      if [ "$kind" = "view" ]; then
+        check_cmd=(view --profile futurenet "$project_name" "$method")
+      else
+        check_cmd=(call --profile futurenet "$project_name" "$method")
+      fi
+      local arg
+      for arg in "${check_args[@]+"${check_args[@]}"}"; do
+        check_cmd+=("--arg" "$arg")
+      done
+      if ! (cd "$project_work" && thruput_run "${check_cmd[@]}" >/dev/null 2>&1); then
+        check_failed=1
+        add_result "$project_name" "failure" "$EXIT_CONTRACT" "$stage" "check $kind $method failed"
+      fi
+    done < <(python3 - "$smoke_json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+for check in data.get("checks", []):
+    parts = [check.get("kind", "view"), check.get("method", "")]
+    parts.extend(check.get("args", []))
+    print("\t".join(parts))
+PY
+    )
+    if [ "$check_failed" -ne 0 ]; then
+      overall_exit=$(( overall_exit > EXIT_CONTRACT ? overall_exit : EXIT_CONTRACT ))
+      add_result "$project_name" "failure" "$EXIT_CONTRACT" "$stage" "one or more contract checks failed"
+      return
+    fi
+  fi
+
+  add_result "$project_name" "ok" "$EXIT_OK" "$stage" "all smoke steps succeeded"
+}
+
+# --- main -------------------------------------------------------------------
+
+main() {
+  if ! command -v thruput >/dev/null 2>&1; then
+    echo "thruput CLI is not on PATH. Install it with:" >&2
+    echo "  cargo install thruput --locked --version 0.49.1" >&2
+    write_summary "error"
+    exit "$EXIT_SCRIPT"
+  fi
+
+  mapfile -t projects < <(discover_projects)
+
+  if [ "${#projects[@]}" -eq 0 ]; then
+    add_result "(none)" "skipped" "$EXIT_OK" "discover" "no Thruput project discovered"
+    write_summary "skipped"
+    exit "$EXIT_OK"
+  fi
+
+  local project_dir
+  for project_dir in "${projects[@]}"; do
+    smoke_project "$project_dir"
+  done
+
+  if [ "$overall_exit" -eq "$EXIT_OK" ]; then
+    write_summary "ok"
+  elif [ "$overall_exit" -eq "$EXIT_NETWORK" ]; then
+    write_summary "network_unavailable"
+  elif [ "$overall_exit" -eq "$EXIT_CONTRACT" ]; then
+    write_summary "contract_check_failure"
+  else
+    write_summary "error"
+  fi
+  exit "$overall_exit"
+}
+
+main "$@"

@@ -1,0 +1,144 @@
+name: Thruput CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'examples/thruput/**'
+      - 'crates/cougr-thruput/**'
+      - '.github/workflows/thruput.yml'
+  workflow_dispatch:
+  schedule:
+    # Weekly smoke on the default branch (schedule runs only on the default branch).
+    - cron: '0 0 * * 0'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The Thruput CLI version is pinned in exactly one place: here.
+  THRUPUT_VERSION: 0.49.1
+
+concurrency:
+  group: thruput-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  discover:
+    name: Discover Thruput projects
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: discover
+        name: Build matrix of Thruput project directories
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          root = os.getcwd()
+          include = []
+
+          examples_dir = os.path.join(root, "examples", "thruput")
+          if os.path.isdir(examples_dir):
+              for name in sorted(os.listdir(examples_dir)):
+                  directory = os.path.join(examples_dir, name)
+                  if os.path.isdir(directory) and os.path.isfile(
+                      os.path.join(directory, "Cargo.toml")
+                  ):
+                      include.append(
+                          {
+                              "project": os.path.join("examples", "thruput", name),
+                              "name": name,
+                          }
+                      )
+
+          crate = os.path.join(root, "crates", "cougr-thruput")
+          if os.path.isfile(os.path.join(crate, "Cargo.toml")):
+              include.append(
+                  {"project": "crates/cougr-thruput", "name": "cougr-thruput"}
+              )
+
+          matrix = {"include": include}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+          PY
+
+  build-test:
+    name: Build and test Thruput project
+    needs: discover
+    # Skip cleanly when no Thruput project exists yet (empty discovery).
+    if: ${{ needs.discover.outputs.matrix != '{"include":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@nightly-2026-07-01
+        with:
+          targets: riscv32im-unknown-none-elf
+          components: rustfmt, rust-src
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cougr-thruput
+
+      - name: Install Thruput CLI
+        run: cargo install thruput --locked --version ${{ env.THRUPUT_VERSION }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build RV32 artifact
+        run: thruput build
+
+      - name: Run RV32 tests
+        run: thruput test
+
+  futurenet-smoke:
+    name: FutureNet smoke test
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@nightly-2026-07-01
+        with:
+          targets: riscv32im-unknown-none-elf
+          components: rust-src
+
+      - name: Install Thruput CLI
+        run: cargo install thruput --locked --version ${{ env.THRUPUT_VERSION }}
+
+      - name: FutureNet smoke test
+        env:
+          THRUPUT_VERSION: ${{ env.THRUPUT_VERSION }}
+        run: bash scripts/thruput-smoke.sh
+
+      - name: Upload smoke summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thruput-futurenet-smoke-summary
+          path: thruput-smoke-summary.json
