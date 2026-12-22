@@ -8,9 +8,9 @@
 # configs are ever written to the user's real home; only temporary
 # directories are used.
 #
-# It writes a sanitized JSON summary to the repository root
-# (thruput-smoke-summary.json). The summary never contains keys, seeds,
-# configs, or ELF artifacts.
+# It writes a sanitized JSON summary to a temporary file, or to the path in
+# THRUPUT_SMOKE_SUMMARY when set, and prints that path on exit. The summary
+# never contains keys, seeds, configs, or ELF artifacts.
 #
 # Exit codes:
 #   0  success
@@ -26,7 +26,7 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 
-SUMMARY_FILE="$REPO_ROOT/thruput-smoke-summary.json"
+SUMMARY_FILE="${THRUPUT_SMOKE_SUMMARY:-$(mktemp -t thruput-smoke-summary.XXXXXX.json)}"
 
 WORK_ROOT="$(mktemp -d)"
 HOME_DIR="$(mktemp -d)"
@@ -41,9 +41,12 @@ overall_exit=$EXIT_OK
 RESULTS_JSON=""
 
 # Invoked via trap on EXIT below.
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 cleanup() {
   rm -rf "$WORK_ROOT" "$HOME_DIR"
+  if [ -n "${SUMMARY_FILE:-}" ] && [ -f "$SUMMARY_FILE" ]; then
+    printf 'Smoke summary written to %s\n' "$SUMMARY_FILE"
+  fi
 }
 trap cleanup EXIT
 
@@ -159,6 +162,24 @@ discover_projects() {
   printf '%s\n' "${found[@]}"
 }
 
+# Copy a project into the isolated work directory. Build artifacts and VCS
+# metadata are excluded so the repository stays clean and git-ignored build
+# outputs are not reused.
+copy_project_to_workdir() {
+  local project_dir="$1"
+  local project_work="$2"
+  mkdir -p "$project_work"
+  tar -C "$project_dir" \
+    --exclude='target' \
+    --exclude='.git' \
+    --exclude='.thruput' \
+    --exclude='dist' \
+    --exclude='node_modules' \
+    --exclude='*.elf' \
+    --exclude='*.rv32a' \
+    -cf - . | tar -C "$project_work" -xf -
+}
+
 # --- smoke one project ------------------------------------------------------
 
 smoke_project() {
@@ -181,7 +202,12 @@ smoke_project() {
     return
   fi
 
-  # 2. Faucet: airdrop on FutureNet (network / faucet).
+  # 2. Copy project sources into the work directory so deploy has Cargo.toml,
+  #    .cargo/contract.toml, thruput.toml, and src/ available while all build
+  #    and deploy artifacts stay outside the repository.
+  copy_project_to_workdir "$project_dir" "$project_work"
+
+  # 3. Faucet: airdrop on FutureNet (network / faucet).
   stage="airdrop"
   if ! (cd "$project_work" && thruput_run airdrop --profile futurenet >/dev/null 2>&1); then
     add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet airdrop unavailable"
@@ -189,7 +215,7 @@ smoke_project() {
     return
   fi
 
-  # 3. Estimate deployment cost (RPC).
+  # 4. Estimate deployment cost (RPC).
   stage="estimate"
   if ! (cd "$project_work" && thruput_run deploy --profile futurenet --estimate >/dev/null 2>&1); then
     add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet deploy estimate unavailable"
@@ -211,7 +237,7 @@ smoke_project() {
     fi
   fi
 
-  # 4. Deploy with explicit --fund and --init plus --non-interactive --yes.
+  # 5. Deploy with explicit --fund and --init plus --non-interactive --yes.
   #    Only attempted when smoke.json configures both --fund and --init, since
   #    those values are project-specific (see the per-project README for the
   #    funding estimate and init call). When not configured, the network
@@ -230,7 +256,7 @@ smoke_project() {
     fi
   fi
 
-  # 5. Call / view checks from smoke.json (contract checks).
+  # 6. Call / view checks from smoke.json (contract checks).
   stage="checks"
   if [ -f "$smoke_json" ]; then
     local check_failed=0
