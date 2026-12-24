@@ -29,9 +29,7 @@ cd "$REPO_ROOT" || exit 1
 SUMMARY_FILE="${THRUPUT_SMOKE_SUMMARY:-$(mktemp -t thruput-smoke-summary.XXXXXX.json)}"
 
 WORK_ROOT="$(mktemp -d)"
-HOME_DIR="$(mktemp -d)"
 ERR_FILE="$(mktemp -t thruput-smoke-stderr.XXXXXX)"
-export HOME="$HOME_DIR"
 
 EXIT_OK=0
 EXIT_SCRIPT=1
@@ -44,7 +42,7 @@ RESULTS_JSON=""
 # Invoked via trap on EXIT below.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
-  rm -rf "$WORK_ROOT" "$HOME_DIR" "$ERR_FILE"
+  rm -rf "$WORK_ROOT" "$ERR_FILE"
   if [ -n "${SUMMARY_FILE:-}" ] && [ -f "$SUMMARY_FILE" ]; then
     printf 'Smoke summary written to %s\n' "$SUMMARY_FILE"
   fi
@@ -166,11 +164,16 @@ sanitize_error_line() {
 }
 
 # Print one sanitized line from the captured CLI stderr to the job log.
+# Confirmation reviews also write detail lines such as "recipient: ..." to
+# stderr, so prefer the CLI's own error line and fall back to the last line.
 log_cli_error() {
   local label="$1"
   local line=""
   if [ -f "$ERR_FILE" ]; then
-    line="$(grep -m1 -v '^[[:space:]]*$' "$ERR_FILE" 2>/dev/null || true)"
+    line="$(grep -iE '(^|[[:space:]])error:' "$ERR_FILE" | tail -n 1 || true)"
+    if [ -z "$line" ]; then
+      line="$(grep -v '^[[:space:]]*$' "$ERR_FILE" | tail -n 1 || true)"
+    fi
   fi
   if [ -z "$line" ]; then
     line="no CLI error output captured"
@@ -256,6 +259,11 @@ smoke_project() {
   local project_work="$WORK_ROOT/$project_name"
   mkdir -p "$project_work"
 
+  # Isolated HOME so each project gets its own temporary profile and key.
+  local project_home="$WORK_ROOT/home-$project_name"
+  mkdir -p "$project_home"
+  export HOME="$project_home"
+
   local stage="init"
   local code
 
@@ -277,7 +285,14 @@ smoke_project() {
     return
   fi
 
-  # 4. Estimate deployment cost (RPC).
+  # 4. Build the RV32 artifact that deploy --estimate needs.
+  stage="build"
+  if ! (cd "$project_work" && thruput_run build --non-interactive); then
+    fail_step "$project_name" "$stage" "$EXIT_SCRIPT" "thruput build failed" "error"
+    return
+  fi
+
+  # 5. Estimate deployment cost (RPC).
   stage="estimate"
   if ! (cd "$project_work" && thruput_run deploy --profile futurenet --estimate --non-interactive); then
     fail_step "$project_name" "$stage" "$EXIT_NETWORK" "futurenet deploy estimate unavailable" "error"
@@ -298,7 +313,7 @@ smoke_project() {
     fi
   fi
 
-  # 5. Deploy with explicit --fund and --init plus --non-interactive --yes.
+  # 6. Deploy with explicit --fund and --init plus --non-interactive --yes.
   #    Only attempted when smoke.json configures both --fund and --init, since
   #    those values are project-specific (see the per-project README for the
   #    funding estimate and init call). When not configured, the network
@@ -316,7 +331,7 @@ smoke_project() {
     fi
   fi
 
-  # 6. Call / view checks from smoke.json (contract checks).
+  # 7. Call / view checks from smoke.json (contract checks).
   stage="checks"
   if [ -f "$smoke_json" ]; then
     local check_failed=0
