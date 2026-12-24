@@ -30,6 +30,7 @@ SUMMARY_FILE="${THRUPUT_SMOKE_SUMMARY:-$(mktemp -t thruput-smoke-summary.XXXXXX.
 
 WORK_ROOT="$(mktemp -d)"
 HOME_DIR="$(mktemp -d)"
+ERR_FILE="$(mktemp -t thruput-smoke-stderr.XXXXXX)"
 export HOME="$HOME_DIR"
 
 EXIT_OK=0
@@ -43,7 +44,7 @@ RESULTS_JSON=""
 # Invoked via trap on EXIT below.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
-  rm -rf "$WORK_ROOT" "$HOME_DIR"
+  rm -rf "$WORK_ROOT" "$HOME_DIR" "$ERR_FILE"
   if [ -n "${SUMMARY_FILE:-}" ] && [ -f "$SUMMARY_FILE" ]; then
     printf 'Smoke summary written to %s\n' "$SUMMARY_FILE"
   fi
@@ -139,9 +140,72 @@ write_summary() {
 EOF
 }
 
-# Run a thruput subcommand exactly as typed; thruput must be on PATH.
+# Run a thruput subcommand and capture its stderr in ERR_FILE so failures can
+# be logged safely. Stdout is discarded; the CLI exit code is returned.
 thruput_run() {
-  command thruput "$@"
+  local rc=0
+  command thruput "$@" >/dev/null 2>"$ERR_FILE" || rc=$?
+  return "$rc"
+}
+
+# Remove secrets, keys, and filesystem paths from one CLI error line.
+sanitize_error_line() {
+  local line="$1"
+  line="$(printf '%s' "$line" | tr -d '\000-\037' | tr -s '[:space:]' ' ')"
+  line="$(printf '%s' "$line" | sed -E \
+    -e 's/[A-Za-z0-9+\/=_-]{32,}/[redacted]/g' \
+    -e 's#[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+#<path>#g' \
+    -e 's#(^|[[:space:](\"=])(/[^[:space:]]*|~[^[:space:]]*)#\1<path>#g' \
+    -e 's/[?&][^[:space:]]*/[query redacted]/g' \
+    -e 's/[Bb]earer [^[:space:]]+/Bearer [redacted]/g' \
+    -e 's/([Tt]oken|[Ss]ecret|[Ss]eed|[Pp]assword|[Aa]uthorization)[=:][^[:space:]]+/\1=[redacted]/g')"
+  if [ "${#line}" -gt 300 ]; then
+    line="${line:0:300}..."
+  fi
+  printf '%s' "$line"
+}
+
+# Print one sanitized line from the captured CLI stderr to the job log.
+log_cli_error() {
+  local label="$1"
+  local line=""
+  if [ -f "$ERR_FILE" ]; then
+    line="$(grep -m1 -v '^[[:space:]]*$' "$ERR_FILE" 2>/dev/null || true)"
+  fi
+  if [ -z "$line" ]; then
+    line="no CLI error output captured"
+  fi
+  line="$(sanitize_error_line "$line")"
+  printf 'thruput %s failed: %s\n' "$label" "$line" >&2
+}
+
+# Return 0 when the captured stderr looks like a flag or usage error rather
+# than a network or faucet outage.
+is_cli_usage_error() {
+  [ -f "$ERR_FILE" ] || return 1
+  grep -qiE 'usage:|unexpected argument|unrecognized|unknown (flag|option|argument)|invalid (value|option|flag)|required (argument|arguments)|required arguments were not provided|cannot be used|non-interactive|--yes|stdin is not a terminal|not a tty|interactive' "$ERR_FILE"
+}
+
+# Log a failed step and record its result. CLI flag/usage errors map to
+# EXIT_SCRIPT; other failures keep default_code.
+fail_step() {
+  local project="$1"
+  local stage="$2"
+  local default_code="$3"
+  local default_message="$4"
+  local status="$5"
+  local code="$default_code"
+  local message="$default_message"
+
+  log_cli_error "$stage"
+  if is_cli_usage_error; then
+    code="$EXIT_SCRIPT"
+    message="thruput $stage CLI usage error"
+    status="error"
+  fi
+
+  add_result "$project" "$status" "$code" "$stage" "$message"
+  overall_exit=$(( overall_exit > code ? overall_exit : code ))
 }
 
 # --- discovery --------------------------------------------------------------
@@ -196,9 +260,8 @@ smoke_project() {
   local code
 
   # 1. Create a temporary profile and signing key.
-  if ! (cd "$project_work" && thruput_run init --non-interactive --generate-key >/dev/null 2>&1); then
-    add_result "$project_name" "error" "$EXIT_SCRIPT" "$stage" "thruput init failed"
-    overall_exit=$(( overall_exit > EXIT_SCRIPT ? overall_exit : EXIT_SCRIPT ))
+  if ! (cd "$project_work" && thruput_run init --non-interactive --generate-key); then
+    fail_step "$project_name" "$stage" "$EXIT_SCRIPT" "thruput init failed" "error"
     return
   fi
 
@@ -209,17 +272,15 @@ smoke_project() {
 
   # 3. Faucet: airdrop on FutureNet (network / faucet).
   stage="airdrop"
-  if ! (cd "$project_work" && thruput_run airdrop --profile futurenet >/dev/null 2>&1); then
-    add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet airdrop unavailable"
-    overall_exit=$(( overall_exit > EXIT_NETWORK ? overall_exit : EXIT_NETWORK ))
+  if ! (cd "$project_work" && thruput_run airdrop --profile futurenet --non-interactive --yes); then
+    fail_step "$project_name" "$stage" "$EXIT_NETWORK" "futurenet airdrop unavailable" "error"
     return
   fi
 
   # 4. Estimate deployment cost (RPC).
   stage="estimate"
-  if ! (cd "$project_work" && thruput_run deploy --profile futurenet --estimate >/dev/null 2>&1); then
-    add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet deploy estimate unavailable"
-    overall_exit=$(( overall_exit > EXIT_NETWORK ? overall_exit : EXIT_NETWORK ))
+  if ! (cd "$project_work" && thruput_run deploy --profile futurenet --estimate --non-interactive); then
+    fail_step "$project_name" "$stage" "$EXIT_NETWORK" "futurenet deploy estimate unavailable" "error"
     return
   fi
 
@@ -249,9 +310,8 @@ smoke_project() {
     for arg in "${init_args[@]+"${init_args[@]}"}"; do
       deploy_args+=(--init-arg "$arg")
     done
-    if ! (cd "$project_work" && thruput_run deploy "${deploy_args[@]}" >/dev/null 2>&1); then
-      add_result "$project_name" "error" "$EXIT_NETWORK" "$stage" "futurenet deploy failed"
-      overall_exit=$(( overall_exit > EXIT_NETWORK ? overall_exit : EXIT_NETWORK ))
+    if ! (cd "$project_work" && thruput_run deploy "${deploy_args[@]}"); then
+      fail_step "$project_name" "$stage" "$EXIT_NETWORK" "futurenet deploy failed" "error"
       return
     fi
   fi
@@ -260,6 +320,7 @@ smoke_project() {
   stage="checks"
   if [ -f "$smoke_json" ]; then
     local check_failed=0
+    local check_script_failed=0
     while IFS=$'\t' read -r -a fields; do
       [ "${#fields[@]}" -gt 0 ] || continue
       local kind="${fields[0]}"
@@ -268,17 +329,24 @@ smoke_project() {
       local check_args=("${fields[@]:2}")
       local check_cmd=()
       if [ "$kind" = "view" ]; then
-        check_cmd=(view --profile futurenet "$project_name" "$method")
+        check_cmd=(view --profile futurenet --non-interactive "$project_name" "$method")
       else
-        check_cmd=(call --profile futurenet "$project_name" "$method")
+        check_cmd=(call --profile futurenet --non-interactive --yes "$project_name" "$method")
       fi
       local arg
       for arg in "${check_args[@]+"${check_args[@]}"}"; do
         check_cmd+=("--arg" "$arg")
       done
-      if ! (cd "$project_work" && thruput_run "${check_cmd[@]}" >/dev/null 2>&1); then
-        check_failed=1
-        add_result "$project_name" "failure" "$EXIT_CONTRACT" "$stage" "check $kind $method failed"
+      if ! (cd "$project_work" && thruput_run "${check_cmd[@]}"); then
+        log_cli_error "check $kind $method"
+        if is_cli_usage_error; then
+          check_script_failed=1
+          add_result "$project_name" "error" "$EXIT_SCRIPT" "$stage" "thruput check $kind CLI usage error"
+          overall_exit=$(( overall_exit > EXIT_SCRIPT ? overall_exit : EXIT_SCRIPT ))
+        else
+          check_failed=1
+          add_result "$project_name" "failure" "$EXIT_CONTRACT" "$stage" "check $kind $method failed"
+        fi
       fi
     done < <(python3 - "$smoke_json" <<'PY'
 import json
@@ -295,6 +363,9 @@ PY
     if [ "$check_failed" -ne 0 ]; then
       overall_exit=$(( overall_exit > EXIT_CONTRACT ? overall_exit : EXIT_CONTRACT ))
       add_result "$project_name" "failure" "$EXIT_CONTRACT" "$stage" "one or more contract checks failed"
+      return
+    fi
+    if [ "$check_script_failed" -ne 0 ]; then
       return
     fi
   fi
